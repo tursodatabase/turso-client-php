@@ -2,6 +2,8 @@
 #[cfg_attr(windows, feature(abi_vectorcall))]
 use ext_php_rs::convert::IntoZval;
 
+use std::cell::RefCell;
+
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::Zval;
 use ext_php_rs::{php_class, php_impl};
@@ -17,36 +19,30 @@ use crate::{
     OFFLINE_CONNECTION_REGISTRY,
 };
 
-/// Reads the string form of a column's value type from a row set: from the
-/// first row when one exists, otherwise from the row set's declared column
-/// type (SQLite value types are per-row; zero-row results report the declared
-/// type — Null for local databases, the server's column type for remote
-/// queries).
-async fn column_type_from_rows(
-    rows: &mut libsql::Rows,
-    column_index: i32,
-) -> Result<String, PhpException> {
-    match rows.next().await {
-        Ok(Some(row)) => {
-            let column_type = row.column_type(column_index).or_else(|_| {
-                Err(PhpException::from(format!(
-                    "Column index {} out of bounds",
-                    column_index
-                )))
-            })?;
-            Ok(format!("{:?}", column_type))
-        }
-        Ok(None) => {
-            let column_type = rows.column_type(column_index).or_else(|_| {
-                Err(PhpException::from(format!(
-                    "Column index {} out of bounds",
-                    column_index
-                )))
-            })?;
-            Ok(format!("{:?}", column_type))
-        }
-        Err(e) => Err(PhpException::from(format!("Failed to fetch row: {}", e))),
-    }
+/// Extracts column names in index order from an active row set.
+fn extract_column_names(rows: &libsql::Rows) -> Vec<String> {
+    (0..rows.column_count())
+        .map(|idx| rows.column_name(idx).unwrap_or("").to_string())
+        .collect()
+}
+
+/// Extracts stringified column types in index order from the first row when one
+/// exists, otherwise from the row set's declared column types (SQLite value
+/// types are per-row; zero-row results report Null for local databases or the
+/// server's declared column type for remote queries).
+fn extract_column_types(rows: &libsql::Rows, first_row: Option<&libsql::Row>) -> Vec<String> {
+    (0..rows.column_count())
+        .map(|idx| {
+            let col_type = match first_row {
+                Some(row) => row.column_type(idx),
+                None => rows.column_type(idx),
+            };
+            match col_type {
+                Ok(t) => format!("{:?}", t),
+                Err(_) => "Null".to_string(),
+            }
+        })
+        .collect()
 }
 
 pub enum FetchResult {
@@ -125,6 +121,119 @@ pub struct LibSQLResult {
     pub force_remote: Option<bool>,
     pub is_offline_mode: bool,
     pub sqld_offline_mode: bool,
+    column_names: RefCell<Option<Vec<String>>>,
+    column_types: RefCell<Option<Vec<String>>>,
+}
+
+impl LibSQLResult {
+    /// Returns cached column names, populating them via statement preparation
+    /// (without executing the query) on non-offline connections so calling
+    /// `numColumns()` / `columnName()` does not re-execute the statement.
+    fn ensure_column_names(&self) -> Result<Vec<String>, PhpException> {
+        if let Some(names) = self.column_names.borrow().as_ref() {
+            return Ok(names.clone());
+        }
+
+        let names = if self.is_offline_mode {
+            let offline_registry = OFFLINE_CONNECTION_REGISTRY
+                .lock()
+                .map_err(|_| PhpException::from("Failed to lock offline connection registry"))?;
+            let offline_conn = offline_registry
+                .get(&self.conn_string)
+                .ok_or_else(|| PhpException::from("Offline connection not found"))?;
+
+            let rows = offline_conn
+                .query(
+                    self.sql.as_str(),
+                    self.query_params.clone(),
+                    self.force_remote.clone(),
+                )
+                .map_err(|e| PhpException::from(e.to_string()))?;
+
+            extract_column_names(&rows)
+        } else {
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| PhpException::from("Connection not available"))?;
+
+            runtime().block_on(async {
+                let mut stmt = conn
+                    .prepare(self.sql.as_str())
+                    .await
+                    .map_err(|e| PhpException::from(e.to_string()))?;
+                let names: Vec<String> = stmt
+                    .columns()
+                    .iter()
+                    .map(|col| col.name().to_string())
+                    .collect();
+                stmt.finalize();
+                Ok::<_, PhpException>(names)
+            })?
+        };
+
+        *self.column_names.borrow_mut() = Some(names.clone());
+        Ok(names)
+    }
+
+    /// Returns cached per-column types, populating both column names and types
+    /// in a single execution when no fetch has populated them yet.
+    fn ensure_column_types(&self) -> Result<Vec<String>, PhpException> {
+        if let Some(types) = self.column_types.borrow().as_ref() {
+            return Ok(types.clone());
+        }
+
+        let (names, types) = if self.is_offline_mode {
+            let offline_registry = OFFLINE_CONNECTION_REGISTRY
+                .lock()
+                .map_err(|_| PhpException::from("Failed to lock offline connection registry"))?;
+            let offline_conn = offline_registry
+                .get(&self.conn_string)
+                .ok_or_else(|| PhpException::from("Offline connection not found"))?;
+
+            let mut rows = offline_conn
+                .query(
+                    self.sql.as_str(),
+                    self.query_params.clone(),
+                    self.force_remote.clone(),
+                )
+                .map_err(|e| PhpException::from(e.to_string()))?;
+
+            runtime().block_on(async {
+                let names = extract_column_names(&rows);
+                let first = rows
+                    .next()
+                    .await
+                    .map_err(|e| PhpException::from(format!("Failed to fetch row: {}", e)))?;
+                let types = extract_column_types(&rows, first.as_ref());
+                Ok::<_, PhpException>((names, types))
+            })?
+        } else {
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| PhpException::from("Connection not available"))?;
+
+            runtime().block_on(async {
+                let mut rows = conn
+                    .query(self.sql.as_str(), self.parameters.clone())
+                    .await
+                    .map_err(|e| PhpException::from(e.to_string()))?;
+
+                let names = extract_column_names(&rows);
+                let first = rows
+                    .next()
+                    .await
+                    .map_err(|e| PhpException::from(format!("Failed to fetch row: {}", e)))?;
+                let types = extract_column_types(&rows, first.as_ref());
+                Ok::<_, PhpException>((names, types))
+            })?
+        };
+
+        *self.column_names.borrow_mut() = Some(names);
+        *self.column_types.borrow_mut() = Some(types.clone());
+        Ok(types)
+    }
 }
 
 #[php_impl]
@@ -154,6 +263,8 @@ impl LibSQLResult {
             force_remote: None,
             is_offline_mode: false,
             sqld_offline_mode: false,
+            column_names: RefCell::new(None),
+            column_types: RefCell::new(None),
         })
     }
 
@@ -180,6 +291,8 @@ impl LibSQLResult {
             force_remote: Some(force_remote.unwrap_or(false)),
             is_offline_mode: true,
             sqld_offline_mode: true,
+            column_names: RefCell::new(None),
+            column_types: RefCell::new(None),
         })
     }
 
@@ -205,19 +318,27 @@ impl LibSQLResult {
                         .await
                         .map_err(|e| PhpException::from(e.to_string()))
                 })?;
+                *self.column_names.borrow_mut() = Some(extract_column_names(&rows));
                 return Ok(FetchResult::Iterator(LibSQLIterator::from_rows(rows)));
             }
 
-            let query_result = runtime().block_on(async {
+            let (results, col_names, col_types) = runtime().block_on(async {
                 let mut rows = conn
                     .query(self.sql.as_str(), self.parameters.clone())
                     .await
                     .map_err(|e| PhpException::from(e.to_string()))?;
 
+                let col_names = extract_column_names(&rows);
+                let mut col_types: Option<Vec<String>> = None;
                 let mut results: Vec<Vec<(String, libsql::Value)>> = Vec::new();
                 loop {
                     match rows.next().await {
-                        Ok(Some(row)) => results.push(collect_row_map(&rows, &row, mode)?),
+                        Ok(Some(row)) => {
+                            if col_types.is_none() {
+                                col_types = Some(extract_column_types(&rows, Some(&row)));
+                            }
+                            results.push(collect_row_map(&rows, &row, mode)?);
+                        }
                         Ok(None) => break,
                         Err(e) => {
                             return Err(PhpException::from(format!("Failed to fetch row: {}", e)))
@@ -225,10 +346,12 @@ impl LibSQLResult {
                     }
                 }
 
-                Ok(results)
-            });
+                let col_types = col_types.unwrap_or_else(|| extract_column_types(&rows, None));
+                Ok::<_, PhpException>((results, col_names, col_types))
+            })?;
 
-            let results = query_result?;
+            *self.column_names.borrow_mut() = Some(col_names);
+            *self.column_types.borrow_mut() = Some(col_types);
             let mut arr = ext_php_rs::types::ZendHashTable::new();
 
             for result in results {
@@ -270,21 +393,29 @@ impl LibSQLResult {
                     self.force_remote.clone(),
                 )
                 .map_err(|e| PhpException::from(e.to_string()))?;
+            *self.column_names.borrow_mut() = Some(extract_column_names(&rows));
             return Ok(FetchResult::Iterator(LibSQLIterator::from_rows(rows)));
         }
 
-        let query_result = match offline_conn.query(
+        let (results, col_names, col_types) = match offline_conn.query(
             self.sql.as_str(),
             self.query_params.clone(),
             self.force_remote.clone(),
         ) {
             Ok(mut rows) => {
+                let col_names = extract_column_names(&rows);
+                let mut col_types: Option<Vec<String>> = None;
                 let mut results: Vec<Vec<(String, libsql::Value)>> = Vec::new();
 
                 runtime().block_on(async {
                     loop {
                         match rows.next().await {
-                            Ok(Some(row)) => results.push(collect_row_map(&rows, &row, mode)?),
+                            Ok(Some(row)) => {
+                                if col_types.is_none() {
+                                    col_types = Some(extract_column_types(&rows, Some(&row)));
+                                }
+                                results.push(collect_row_map(&rows, &row, mode)?);
+                            }
                             Ok(None) => break,
                             Err(e) => {
                                 return Err(PhpException::from(format!(
@@ -297,12 +428,14 @@ impl LibSQLResult {
                     Ok(())
                 })?;
 
-                Ok(results)
+                let col_types = col_types.unwrap_or_else(|| extract_column_types(&rows, None));
+                Ok((results, col_names, col_types))
             }
             Err(e) => Err(PhpException::from(e.to_string())),
-        };
+        }?;
 
-        let results = query_result?;
+        *self.column_names.borrow_mut() = Some(col_names);
+        *self.column_types.borrow_mut() = Some(col_types);
         let mut arr = ext_php_rs::types::ZendHashTable::new();
 
         for result in results {
@@ -333,47 +466,48 @@ impl LibSQLResult {
                 .as_ref()
                 .ok_or_else(|| PhpException::from("Connection not available"))?;
 
-            let query_result = runtime().block_on(async {
+            let (result, col_names, col_types) = runtime().block_on(async {
                 let mut rows = conn
                     .query(self.sql.as_str(), self.parameters.clone())
                     .await
                     .map_err(|e| PhpException::from(e.to_string()))?;
+                let col_names = extract_column_names(&rows);
                 let mut result: Vec<(String, libsql::Value)> = Vec::new();
 
-                match rows.next().await {
+                let col_types = match rows.next().await {
                     Ok(Some(row)) => {
+                        let types = extract_column_types(&rows, Some(&row));
                         result = collect_row_map(&rows, &row, mode)?;
+                        types
                     }
-                    Ok(None) => {}
+                    Ok(None) => extract_column_types(&rows, None),
                     Err(e) => {
                         return Err(PhpException::from(format!("Failed to fetch row: {}", e)))
                     }
+                };
+
+                Ok::<_, PhpException>((result, col_names, col_types))
+            })?;
+
+            *self.column_names.borrow_mut() = Some(col_names);
+            *self.column_types.borrow_mut() = Some(col_types);
+
+            let mut sub_arr = ext_php_rs::types::ZendHashTable::new();
+            for (key, value) in result {
+                let zval_value = convert_libsql_value_to_zval(value);
+                match key.parse::<usize>() {
+                    Ok(_) => sub_arr.push(zval_value)?,
+                    Err(_) => sub_arr.insert(key.as_str(), zval_value)?,
                 }
-
-                Ok(result)
-            });
-
-            match query_result {
-                Ok(result) => {
-                    let mut sub_arr = ext_php_rs::types::ZendHashTable::new();
-                    for (key, value) in result {
-                        let zval_value = convert_libsql_value_to_zval(value);
-                        match key.parse::<usize>() {
-                            Ok(_) => sub_arr.push(zval_value)?,
-                            Err(_) => sub_arr.insert(key.as_str(), zval_value)?,
-                        }
-                    }
-
-                    let fetch_result = if mode == LIBSQL_LAZY {
-                        let data = sub_arr.into_zval(false)?;
-                        FetchResult::Iterator(LibSQLIterator::__construct(&data))
-                    } else {
-                        FetchResult::Zval(sub_arr.into_zval(false)?)
-                    };
-                    Ok(fetch_result)
-                }
-                Err(e) => Err(e),
             }
+
+            let fetch_result = if mode == LIBSQL_LAZY {
+                let data = sub_arr.into_zval(false)?;
+                FetchResult::Iterator(LibSQLIterator::__construct(&data))
+            } else {
+                FetchResult::Zval(sub_arr.into_zval(false)?)
+            };
+            Ok(fetch_result)
         } else {
             let result_set = hooks::use_query::query(
                 self.conn_string.clone(),
@@ -410,33 +544,34 @@ impl LibSQLResult {
             .get(&self.conn_string)
             .ok_or_else(|| PhpException::from("Offline connection not found"))?;
 
-        let query_result = match offline_conn.query(
+        let (result, col_names, col_types) = match offline_conn.query(
             self.sql.as_str(),
             self.query_params.clone(),
             self.force_remote.clone(),
         ) {
             Ok(mut rows) => {
+                let col_names = extract_column_names(&rows);
                 let mut result: Vec<(String, libsql::Value)> = Vec::new();
 
-                runtime().block_on(async {
+                let col_types = runtime().block_on(async {
                     match rows.next().await {
                         Ok(Some(row)) => {
+                            let types = extract_column_types(&rows, Some(&row));
                             result = collect_row_map(&rows, &row, mode)?;
+                            Ok(types)
                         }
-                        Ok(None) => {}
-                        Err(e) => {
-                            return Err(PhpException::from(format!("Failed to fetch row: {}", e)))
-                        }
+                        Ok(None) => Ok(extract_column_types(&rows, None)),
+                        Err(e) => Err(PhpException::from(format!("Failed to fetch row: {}", e))),
                     }
-                    Ok(())
                 })?;
 
-                Ok(result)
+                Ok((result, col_names, col_types))
             }
             Err(e) => Err(PhpException::from(e.to_string())),
-        };
+        }?;
 
-        let result = query_result?;
+        *self.column_names.borrow_mut() = Some(col_names);
+        *self.column_types.borrow_mut() = Some(col_types);
 
         let mut sub_arr = ext_php_rs::types::ZendHashTable::new();
         for (key, value) in result {
@@ -457,117 +592,38 @@ impl LibSQLResult {
     }
 
     pub fn column_name(&self, column_index: i32) -> Result<String, PhpException> {
-        if self.is_offline_mode {
-            let offline_registry = OFFLINE_CONNECTION_REGISTRY.lock().unwrap();
-            let offline_conn = offline_registry
-                .get(&self.conn_string)
-                .ok_or_else(|| PhpException::from("Offline connection not found"))?;
-
-            match offline_conn.query(
-                self.sql.as_str(),
-                self.query_params.clone(),
-                self.force_remote.clone(),
-            ) {
-                // Column metadata is available from the row set itself — no
-                // row needs to be fetched, so zero-row queries work too.
-                Ok(rows) => rows
-                    .column_name(column_index)
-                    .map(|name| name.to_string())
-                    .ok_or_else(|| {
-                        PhpException::from(format!("Column index {} out of bounds", column_index))
-                    }),
-                Err(e) => Err(PhpException::from(e.to_string())),
-            }
-        } else {
-            let conn = self
-                .conn
-                .as_ref()
-                .ok_or_else(|| PhpException::from("Connection not available"))?;
-
-            runtime().block_on(async {
-                let rows = conn
-                    .query(self.sql.as_str(), self.parameters.clone())
-                    .await
-                    .map_err(|e| PhpException::from(e.to_string()))?;
-
-                rows.column_name(column_index)
-                    .map(|name| name.to_string())
-                    .ok_or_else(|| {
-                        PhpException::from(format!("Column index {} out of bounds", column_index))
-                    })
+        let names = self.ensure_column_names()?;
+        usize::try_from(column_index)
+            .ok()
+            .and_then(|idx| names.get(idx))
+            .cloned()
+            .ok_or_else(|| {
+                PhpException::from(format!("Column index {} out of bounds", column_index))
             })
-        }
     }
 
     pub fn column_type(&self, column_index: i32) -> Result<String, PhpException> {
-        if self.is_offline_mode {
-            let offline_registry = OFFLINE_CONNECTION_REGISTRY.lock().unwrap();
-            let offline_conn = offline_registry
-                .get(&self.conn_string)
-                .ok_or_else(|| PhpException::from("Offline connection not found"))?;
-
-            match offline_conn.query(
-                self.sql.as_str(),
-                self.query_params.clone(),
-                self.force_remote.clone(),
-            ) {
-                Ok(mut rows) => runtime().block_on(column_type_from_rows(&mut rows, column_index)),
-                Err(e) => Err(PhpException::from(e.to_string())),
-            }
-        } else {
-            let conn = self
-                .conn
-                .as_ref()
-                .ok_or_else(|| PhpException::from("Connection not available"))?;
-
-            runtime().block_on(async {
-                let mut rows = conn
-                    .query(self.sql.as_str(), self.parameters.clone())
-                    .await
-                    .map_err(|e| PhpException::from(e.to_string()))?;
-
-                column_type_from_rows(&mut rows, column_index).await
-            })
-        }
+        let types = self.ensure_column_types()?;
+        Ok(usize::try_from(column_index)
+            .ok()
+            .and_then(|idx| types.get(idx))
+            .cloned()
+            .unwrap_or_else(|| "Null".to_string()))
     }
 
     pub fn num_columns(&self) -> Result<i32, PhpException> {
-        if self.is_offline_mode {
-            let offline_registry = OFFLINE_CONNECTION_REGISTRY.lock().unwrap();
-            let offline_conn = offline_registry
-                .get(&self.conn_string)
-                .ok_or_else(|| PhpException::from("Offline connection not found"))?;
-
-            match offline_conn.query(
-                self.sql.as_str(),
-                self.query_params.clone(),
-                self.force_remote.clone(),
-            ) {
-                // The column count is available from the row set itself — no
-                // row needs to be fetched, so zero-row queries work too.
-                Ok(rows) => Ok(rows.column_count()),
-                Err(e) => Err(PhpException::from(e.to_string())),
-            }
-        } else {
-            let conn = self
-                .conn
-                .as_ref()
-                .ok_or_else(|| PhpException::from("Connection not available"))?;
-
-            runtime().block_on(async {
-                let rows = conn
-                    .query(self.sql.as_str(), self.parameters.clone())
-                    .await
-                    .map_err(|e| PhpException::from(e.to_string()))?;
-
-                Ok(rows.column_count())
-            })
-        }
+        let names = self.ensure_column_names()?;
+        Ok(names.len() as i32)
     }
 
     pub fn reset(&self) -> Result<(), PhpException> {
+        *self.column_names.borrow_mut() = None;
+        *self.column_types.borrow_mut() = None;
+
         if self.is_offline_mode {
-            let offline_registry = OFFLINE_CONNECTION_REGISTRY.lock().unwrap();
+            let offline_registry = OFFLINE_CONNECTION_REGISTRY
+                .lock()
+                .map_err(|_| PhpException::from("Failed to lock offline connection registry"))?;
             let offline_conn = offline_registry
                 .get(&self.conn_string)
                 .ok_or_else(|| PhpException::from("Offline connection not found"))?;
