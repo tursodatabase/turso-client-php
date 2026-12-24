@@ -462,6 +462,17 @@ e2e_scenario('metadata: columns(), parameterName/Count, zero-row column types', 
     $db->execute("INSERT INTO meta VALUES (1, 'x')");
     $withRow = $db->query("SELECT a FROM meta");
     e2e_step($withRow->columnType(0) === 'Integer', 'columnType() reports the per-row type');
+
+    // numColumns()/columnName() must not execute the query, and post-fetch
+    // metadata reads must reuse cached metadata rather than re-executing.
+    $db->execute("CREATE TABLE meta_exec (id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT, b INTEGER)");
+    $ret = $db->query("INSERT INTO meta_exec (a, b) VALUES ('hello', 7) RETURNING id, a, b");
+    e2e_step($ret->numColumns() === 3 && $ret->columnName(1) === 'a' && $ret->columnName(2) === 'b', 'RETURNING column metadata via prepare');
+    e2e_step($db->query("SELECT COUNT(*) FROM meta_exec")->fetchSingle(LibSQL::LIBSQL_NUM)[0] === 0, 'numColumns()/columnName() did not execute RETURNING write');
+    $rows = $ret->fetchArray(LibSQL::LIBSQL_NUM);
+    e2e_step($rows === [[1, 'hello', 7]], 'RETURNING fetchArray returned inserted row');
+    e2e_step($ret->columnType(0) === 'Integer' && $ret->columnType(1) === 'Text' && $ret->columnType(2) === 'Integer', 'post-fetch columnType() uses cached types');
+    e2e_step($db->query("SELECT COUNT(*) FROM meta_exec")->fetchSingle(LibSQL::LIBSQL_NUM)[0] === 1, 'RETURNING write executed exactly once');
     $db->close();
 });
 
